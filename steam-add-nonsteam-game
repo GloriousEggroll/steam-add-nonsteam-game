@@ -1,0 +1,425 @@
+#!/usr/bin/env python3
+"""Add local programs to the running Steam client's library."""
+
+from __future__ import annotations
+
+import argparse
+import configparser
+import hashlib
+import io
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from urllib.parse import quote
+
+
+APP_NAME = "steam-add-nonsteam-game"
+SENTINEL = Path(tempfile.gettempdir()) / "addnonsteamgamefile"
+ProgramTarget = Path | str
+
+
+def parser() -> argparse.ArgumentParser:
+    command = argparse.ArgumentParser(
+        prog=APP_NAME,
+        description="Add one or more local programs to the running Steam client.",
+    )
+    command.add_argument(
+        "paths",
+        metavar="TARGET",
+        nargs="+",
+        help=(
+            "a file path or a literal launch target such as "
+            "lutris:rungameid/220"
+        ),
+    )
+    command.add_argument(
+        "-n",
+        "--name",
+        "--title",
+        dest="name",
+        metavar="TITLE",
+        help=(
+            "use a custom Steam title (only valid with one PATH); "
+            "a persistent .desktop wrapper will be created"
+        ),
+    )
+    command.add_argument(
+        "--allow-duplicate",
+        action="store_true",
+        help="send the request even if the same path already exists in shortcuts.vdf",
+    )
+    command.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="validate and display the Steam URL without changing the library",
+    )
+    return command
+
+
+def resolve_program(value: str | Path) -> ProgramTarget:
+    supplied = os.fspath(value)
+    path = Path(supplied).expanduser()
+
+    try:
+        exists = path.exists()
+    except OSError:
+        exists = False
+
+    # Non-file targets are intentionally preserved byte-for-byte (as text).
+    # Steam shortcuts may use URI handlers or other application-specific
+    # launch strings that are not paths on the local filesystem.
+    if not exists:
+        return supplied
+
+    resolved = path.resolve(strict=True)
+
+    if not resolved.is_file():
+        raise ValueError(f"is not a file: {resolved}")
+
+    suffix = resolved.suffix.casefold()
+    does_not_need_exec_bit = suffix in {".desktop", ".exe"}
+    if not does_not_need_exec_bit and not os.access(resolved, os.X_OK):
+        raise ValueError(
+            f"is not executable: {resolved}\n"
+            f"Run: chmod +x {shlex_quote(str(resolved))}"
+        )
+
+    return resolved
+
+
+def shlex_quote(value: str) -> str:
+    """Quote a path for display without importing a command shell."""
+    import shlex
+
+    return shlex.quote(value)
+
+
+def validate_title(title: str) -> str:
+    title = title.strip()
+    if not title:
+        raise ValueError("the custom title cannot be empty")
+    if "\0" in title or "\n" in title or "\r" in title:
+        raise ValueError("the custom title must be a single line")
+    return title
+
+
+def custom_launcher_path(
+    source: ProgramTarget,
+    title: str,
+    data_home: Path | None = None,
+) -> Path:
+    if data_home is None:
+        configured_data_home = os.environ.get("XDG_DATA_HOME")
+        data_home = (
+            Path(configured_data_home).expanduser()
+            if configured_data_home
+            else Path.home() / ".local/share"
+        )
+
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "-", title).strip("-._").lower()
+    slug = slug[:48] or "custom-title"
+    identity = f"{source}\0{title}".encode("utf-8")
+    digest = hashlib.sha256(identity).hexdigest()[:12]
+    return (
+        data_home
+        / "applications/steam-add-nonsteam-game"
+        / f"{slug}-{digest}.desktop"
+    )
+
+
+def desktop_value(value: str) -> str:
+    return (
+        value.replace("\\", "\\\\")
+        .replace("\n", "\\n")
+        .replace("\r", "\\r")
+        .replace("\t", "\\t")
+    )
+
+
+def desktop_exec_argument(value: str) -> str:
+    # Desktop Entry Exec quoting is not shell quoting. Inside double quotes,
+    # these four characters must be escaped with a backslash.
+    escaped = (
+        value.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("`", "\\`")
+        .replace("$", "\\$")
+    )
+    return f'"{escaped}"'
+
+
+def literal_exec_line(target: str) -> str:
+    """Build a valid desktop Exec line for a non-file launch target."""
+    uri_match = re.match(r"^([A-Za-z][A-Za-z0-9+.-]*):", target)
+    if uri_match:
+        scheme = uri_match.group(1)
+        if shutil.which(scheme):
+            return f"{desktop_exec_argument(scheme)} {desktop_exec_argument(target)}"
+        return f'{desktop_exec_argument("xdg-open")} {desktop_exec_argument(target)}'
+    return desktop_exec_argument(target)
+
+
+def render_custom_launcher(source: ProgramTarget, title: str) -> str:
+    if isinstance(source, Path) and source.suffix.casefold() == ".desktop":
+        desktop_file = configparser.RawConfigParser(
+            interpolation=None,
+            strict=False,
+        )
+        desktop_file.optionxform = str
+        try:
+            with source.open("r", encoding="utf-8") as stream:
+                desktop_file.read_file(stream)
+        except (configparser.Error, OSError, UnicodeError) as error:
+            raise ValueError(f"could not read desktop launcher {source}: {error}") from error
+
+        if not desktop_file.has_section("Desktop Entry"):
+            raise ValueError(f"desktop launcher has no [Desktop Entry] section: {source}")
+
+        for key in tuple(desktop_file["Desktop Entry"]):
+            if key.startswith("Name["):
+                desktop_file.remove_option("Desktop Entry", key)
+        desktop_file.set("Desktop Entry", "Name", title)
+
+        output = io.StringIO()
+        desktop_file.write(output, space_around_delimiters=False)
+        return output.getvalue()
+
+    working_directory = (
+        f"Path={desktop_value(str(source.parent))}\n"
+        if isinstance(source, Path)
+        else ""
+    )
+    exec_line = (
+        desktop_exec_argument(str(source))
+        if isinstance(source, Path)
+        else literal_exec_line(source)
+    )
+    return (
+        "[Desktop Entry]\n"
+        "Type=Application\n"
+        f"Name={desktop_value(title)}\n"
+        f"Exec={exec_line}\n"
+        f"{working_directory}"
+        "Terminal=false\n"
+    )
+
+
+def write_custom_launcher(
+    source: ProgramTarget,
+    title: str,
+    destination: Path,
+) -> None:
+    contents = render_custom_launcher(source, title)
+    destination.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+
+    try:
+        if destination.read_text(encoding="utf-8") == contents:
+            return
+    except FileNotFoundError:
+        pass
+    except (OSError, UnicodeError):
+        pass
+
+    temporary = destination.with_suffix(".desktop.tmp")
+    temporary.write_text(contents, encoding="utf-8")
+    temporary.chmod(0o644)
+    temporary.replace(destination)
+
+
+def steam_url(target: ProgramTarget) -> str:
+    return f"steam://addnonsteamgame/{quote(str(target), safe='')}"
+
+
+def shortcut_files(home: Path | None = None) -> list[Path]:
+    user_home = home or Path.home()
+    roots = (
+        user_home / ".local/share/Steam/userdata",
+        user_home / ".steam/steam/userdata",
+        user_home
+        / ".var/app/com.valvesoftware.Steam/.local/share/Steam/userdata",
+    )
+
+    results: dict[Path, None] = {}
+    for root in roots:
+        if not root.is_dir():
+            continue
+        for candidate in root.glob("*/config/shortcuts.vdf"):
+            try:
+                results[candidate.resolve()] = None
+            except OSError:
+                results[candidate] = None
+    return list(results)
+
+
+def shortcut_contains_target(shortcuts: Path, target: ProgramTarget) -> bool:
+    """Check an exact NUL-terminated target in Steam's binary VDF."""
+    try:
+        contents = shortcuts.read_bytes()
+    except OSError:
+        return False
+    return os.fsencode(str(target)) + b"\0" in contents
+
+
+def shortcut_contains_path(shortcuts: Path, path: Path) -> bool:
+    """Backward-compatible path-specific duplicate check."""
+    return shortcut_contains_target(shortcuts, path)
+
+
+def find_duplicate(
+    target: ProgramTarget,
+    home: Path | None = None,
+) -> Path | None:
+    return next(
+        (
+            shortcuts
+            for shortcuts in shortcut_files(home)
+            if shortcut_contains_target(shortcuts, target)
+        ),
+        None,
+    )
+
+
+def desktop_name(path: ProgramTarget) -> str:
+    if isinstance(path, str):
+        return path
+    if path.suffix.casefold() != ".desktop":
+        return path.stem
+
+    desktop_file = configparser.RawConfigParser(
+        interpolation=None,
+        strict=False,
+    )
+    desktop_file.optionxform = str
+    try:
+        desktop_file.read(path, encoding="utf-8")
+        return desktop_file.get("Desktop Entry", "Name", fallback=path.stem)
+    except (configparser.Error, OSError, UnicodeError):
+        return path.stem
+
+
+def find_steam() -> str:
+    override = os.environ.get("STEAM_ADD_NONSTEAM_STEAM")
+    if override:
+        return override
+
+    steam = shutil.which("steam")
+    if steam is None:
+        raise RuntimeError(
+            "Steam was not found in PATH. Install Steam or set "
+            "STEAM_ADD_NONSTEAM_STEAM to its launcher path."
+        )
+    return steam
+
+
+def send_to_steam(steam: str, url: str) -> None:
+    # Steam's URL handler checks this sentinel before accepting a local path.
+    SENTINEL.touch(mode=0o600, exist_ok=True)
+    subprocess.run([steam, url], check=True)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parser().parse_args(argv)
+
+    if os.geteuid() == 0:
+        print(f"{APP_NAME}: do not run this command as root", file=sys.stderr)
+        return 1
+
+    if args.name is not None and len(args.paths) != 1:
+        print(
+            f"{APP_NAME}: --name can only be used with one TARGET",
+            file=sys.stderr,
+        )
+        return 2
+
+    custom_title = None
+    if args.name is not None:
+        try:
+            custom_title = validate_title(args.name)
+        except ValueError as error:
+            print(f"{APP_NAME}: {error}", file=sys.stderr)
+            return 2
+
+    resolved_paths: list[ProgramTarget] = []
+    failed = False
+    for supplied_path in args.paths:
+        try:
+            resolved_paths.append(resolve_program(supplied_path))
+        except ValueError as error:
+            print(f"{APP_NAME}: {error}", file=sys.stderr)
+            failed = True
+
+    if failed:
+        return 2
+
+    steam = ""
+    if not args.dry_run:
+        try:
+            steam = find_steam()
+        except RuntimeError as error:
+            print(f"{APP_NAME}: {error}", file=sys.stderr)
+            return 1
+
+    added = 0
+    for source in resolved_paths:
+        path = source
+        name = desktop_name(source)
+        uses_launcher = custom_title is not None or isinstance(source, str)
+        if custom_title is not None:
+            name = custom_title
+        if uses_launcher:
+            path = custom_launcher_path(source, name)
+
+        duplicate = None if args.allow_duplicate else find_duplicate(path)
+
+        if duplicate is not None:
+            print(
+                f"Already in Steam: {name}\n"
+                f"  Source: {source}\n"
+                + (f"  Launcher: {path}\n" if uses_launcher else "")
+                + f"  Found in: {duplicate}"
+            )
+            continue
+
+        url = steam_url(path)
+        if args.dry_run:
+            print(
+                f"Would add: {name}\n"
+                f"  Source: {source}\n"
+                + (f"  Launcher: {path}\n" if uses_launcher else "")
+                + f"  URL: {url}"
+            )
+            added += 1
+            continue
+
+        try:
+            if uses_launcher:
+                write_custom_launcher(source, name, path)
+            send_to_steam(steam, url)
+        except (OSError, ValueError, subprocess.CalledProcessError) as error:
+            print(
+                f"{APP_NAME}: could not add {source}: {error}",
+                file=sys.stderr,
+            )
+            failed = True
+            continue
+
+        print(
+            f"Added to Steam: {name}\n"
+            f"  Source: {source}"
+            + (f"\n  Launcher: {path}" if uses_launcher else "")
+        )
+        added += 1
+
+    if failed:
+        return 1
+    if added == 0 and args.dry_run:
+        return 0
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
